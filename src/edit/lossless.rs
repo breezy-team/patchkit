@@ -119,6 +119,37 @@ impl Patch {
         self.syntax().children().filter_map(ContextDiffFile::cast)
     }
 
+    /// Replace literal path prefixes in unified and context diff file headers.
+    ///
+    /// Each pair contains the prefix to match and its replacement, including
+    /// any slash. Use an empty match to prepend a prefix or an empty replacement
+    /// to remove one. Unmatched paths and "/dev/null" are preserved. This edits
+    /// only parsed path tokens, preserving timestamps, preambles and hunks.
+    ///
+    /// Call this on a mutable tree, such as the one returned by Parse::tree.
+    /// Returns the number of paths changed.
+    pub fn replace_path_prefixes(&self, old: (&str, &str), new: (&str, &str)) -> usize {
+        let unified = self.patch_files().map(|file| {
+            (
+                file.old_file().and_then(|header| header.path()),
+                file.new_file().and_then(|header| header.path()),
+            )
+        });
+        let context = self.context_diff_files().map(|file| {
+            (
+                file.old_file().and_then(|header| header.path()),
+                file.new_file().and_then(|header| header.path()),
+            )
+        });
+        unified
+            .chain(context)
+            .map(|(old_path, new_path)| {
+                usize::from(replace_path_prefix(old_path, old))
+                    + usize::from(replace_path_prefix(new_path, new))
+            })
+            .sum()
+    }
+
     /// Get all ed commands in this patch
     pub fn ed_commands(&self) -> impl Iterator<Item = EdCommand> {
         self.syntax().children().filter_map(EdCommand::cast)
@@ -153,6 +184,24 @@ impl Patch {
 
         None
     }
+}
+
+fn replace_path_prefix(path: Option<SyntaxToken<Lang>>, (from, to): (&str, &str)) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let Some(suffix) = path.text().strip_prefix(from) else {
+        return false;
+    };
+    if from == to || path.text() == "/dev/null" || (to.is_empty() && suffix.is_empty()) {
+        return false;
+    }
+    let replacement = make_token(SyntaxKind::PATH, &format!("{to}{suffix}"));
+    let index = path.index();
+    path.parent()
+        .unwrap()
+        .splice_children(index..index + 1, vec![replacement.into()]);
+    true
 }
 
 impl PatchFile {
@@ -408,7 +457,7 @@ impl HunkRange {
         let count_str = new_count.to_string();
 
         // Build a replacement NUMBER token
-        let new_token = Self::make_token(SyntaxKind::NUMBER, &count_str);
+        let new_token = make_token(SyntaxKind::NUMBER, &count_str);
 
         // Find the second NUMBER token (the count)
         let mut number_indices = Vec::new();
@@ -428,7 +477,7 @@ impl HunkRange {
         } else if !number_indices.is_empty() {
             // No count yet - insert comma + count after the start number
             let insert_at = number_indices[0] + 1;
-            let comma_token = Self::make_token(SyntaxKind::COMMA, ",");
+            let comma_token = make_token(SyntaxKind::COMMA, ",");
             self.syntax().splice_children(
                 insert_at..insert_at,
                 vec![
@@ -438,16 +487,16 @@ impl HunkRange {
             );
         }
     }
+}
 
-    fn make_token(kind: SyntaxKind, text: &str) -> rowan::SyntaxToken<Lang> {
-        let mut builder = rowan::GreenNodeBuilder::new();
-        builder.start_node(SyntaxKind::ROOT.into());
-        builder.token(kind.into(), text);
-        builder.finish_node();
-        let green = builder.finish();
-        let node = SyntaxNode::new_root_mut(green);
-        node.first_token().unwrap()
-    }
+fn make_token(kind: SyntaxKind, text: &str) -> rowan::SyntaxToken<Lang> {
+    let mut builder = rowan::GreenNodeBuilder::new();
+    builder.start_node(SyntaxKind::ROOT.into());
+    builder.token(kind.into(), text);
+    builder.finish_node();
+    let green = builder.finish();
+    let node = SyntaxNode::new_root_mut(green);
+    node.first_token().unwrap()
 }
 
 impl HunkLine {
@@ -861,5 +910,38 @@ index ccc..ddd 100644
         let file = patch.patch_files().next().unwrap();
         // Paths differ (a/file.txt vs b/file.txt), so shows arrow
         assert_eq!(file.display_name(), "a/file.txt → b/file.txt");
+    }
+}
+
+#[cfg(test)]
+mod path_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn adjusts_only_file_header_paths() {
+        let input =
+            "diff --git a/f b/f\r\n--- /dev/null\r\n+++ b/f\tstamp\r\n@@ -0,0 +1 @@\r\n+b/f\r\n";
+        let patch = parse(input).tree();
+        assert_eq!(patch.replace_path_prefixes(("a/", ""), ("b/", "")), 1);
+        let expected = input.replace("+++ b/f", "+++ f");
+        assert_eq!(patch.syntax().text().to_string(), expected);
+        assert_eq!(patch.replace_path_prefixes(("", "a/"), ("", "b/")), 1);
+        assert_eq!(patch.syntax().text().to_string(), input);
+    }
+
+    #[test]
+    fn replaces_prefixes_in_context_diff_headers() {
+        let input = "*** a/f\tbefore\n--- b/f\tafter\n***************\n*** 1 ****\n! before\n--- 1 ----\n! after\n";
+        let patch = parse(input).tree();
+        assert_eq!(
+            patch.replace_path_prefixes(("a/", "old/"), ("b/", "new/")),
+            2
+        );
+        assert_eq!(
+            patch.syntax().text().to_string(),
+            input
+                .replace("*** a/f", "*** old/f")
+                .replace("--- b/f", "--- new/f")
+        );
     }
 }
