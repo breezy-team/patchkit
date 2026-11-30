@@ -46,6 +46,7 @@ pub mod ed;
 /// Module for lossless parsing and editing of patch files
 pub mod edit;
 pub mod quilt;
+pub mod series_overlap;
 pub mod timestamp;
 pub mod unified;
 
