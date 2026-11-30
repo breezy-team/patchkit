@@ -7,9 +7,21 @@ well as related files (e.g. quilt).
 ## Features
 
 - **Traditional parsing**: Parse patch files into structured data
-- **Lossless parsing** (new): Parse patch files while preserving all formatting and whitespace using the `edit` module
+- **Lossless parsing**: Parse patch files while preserving all formatting and whitespace using the `edit` module
 
-## Example
+## Parse and apply a unified diff
+
+```rust
+use patchkit::{unified::{splitlines, UnifiedPatch}, ContentPatch};
+
+let diff = b"--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-before\n+after\n";
+let patch = UnifiedPatch::parse_patch(splitlines(diff)).unwrap();
+
+let updated = patch.apply_exact(b"before\n").unwrap();
+assert_eq!(updated, b"after\n");
+```
+
+## Inspect a patch while preserving its formatting
 
 ```rust
 use patchkit::edit;
@@ -24,6 +36,7 @@ let patch_text = r#"--- a/file.txt
 "#;
 
 let parsed = edit::parse(patch_text);
+assert!(parsed.ok());
 let patch = parsed.tree();
 
 for patch_file in patch.patch_files() {
