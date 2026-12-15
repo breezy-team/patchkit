@@ -19,36 +19,58 @@ impl EdPatch {
     /// Apply the patch to the data.
     pub fn apply(&self, data: &[&[u8]]) -> Result<Vec<u8>, String> {
         let mut data = data.to_vec();
+        // Number of lines added by earlier hunks minus the number removed.
+        // Hunk line numbers refer to the original file, so they have to be
+        // shifted by this offset before indexing into the patched data.
+        let mut offset: isize = 0;
         for hunk in &self.hunks {
             match hunk {
-                EdHunk::Remove(start, end, expected) | EdHunk::Change(start, end, expected, _) => {
-                    assert_eq!(start, end);
-                    let existing = match data.get(start - 1) {
-                        Some(existing) => existing,
-                        None => return Err(format!("line {} does not exist", start)),
-                    };
-                    if existing != expected {
-                        return Err(format!(
-                            "line {} does not match expected: {:?} != {:?}",
-                            start,
-                            String::from_utf8_lossy(existing).to_string(),
-                            String::from_utf8_lossy(expected).to_string(),
-                        ));
-                    }
-                    data.remove(start - 1);
+                EdHunk::Add(start, _, added) => {
+                    // In a normal-diff "NaM" hunk the text is appended after
+                    // old line N, so the insertion index is N plus the offset.
+                    let at = start
+                        .checked_add_signed(offset)
+                        .filter(|at| *at <= data.len())
+                        .ok_or_else(|| format!("line {} does not exist", start))?;
+                    data.insert(at, added);
+                    offset += 1;
                 }
-                _ => {}
-            }
-            match hunk {
-                EdHunk::Add(start, end, added) | EdHunk::Change(start, end, _, added) => {
-                    assert_eq!(start, end);
-                    data.insert(start - 1, added);
+                EdHunk::Remove(start, _, expected) => {
+                    let index = hunk_line_index(*start, offset, data.len())?;
+                    check_expected_line(*start, data[index], expected)?;
+                    data.remove(index);
+                    offset -= 1;
                 }
-                _ => {}
+                EdHunk::Change(start, _, expected, added) => {
+                    let index = hunk_line_index(*start, offset, data.len())?;
+                    check_expected_line(*start, data[index], expected)?;
+                    data[index] = added.as_slice();
+                }
             }
         }
         Ok(data.concat())
     }
+}
+
+/// Index into the patched data for a hunk line number from the original file.
+fn hunk_line_index(start: usize, offset: isize, len: usize) -> Result<usize, String> {
+    start
+        .checked_sub(1)
+        .and_then(|index| index.checked_add_signed(offset))
+        .filter(|index| *index < len)
+        .ok_or_else(|| format!("line {} does not exist", start))
+}
+
+fn check_expected_line(start: usize, existing: &[u8], expected: &[u8]) -> Result<(), String> {
+    if existing != expected {
+        return Err(format!(
+            "line {} does not match expected: {:?} != {:?}",
+            start,
+            String::from_utf8_lossy(existing).to_string(),
+            String::from_utf8_lossy(expected).to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// A hunk in an ed patch.
@@ -189,10 +211,87 @@ mod apply_patch_tests {
     #[test]
     fn test_apply_add() {
         let patch = EdPatch {
-            hunks: vec![EdHunk::Add(1, 1, b"hello\n".to_vec())],
+            hunks: vec![EdHunk::Add(0, 1, b"hello\n".to_vec())],
         };
         let data = &[&b"world\n"[..]][..];
         assert_eq!(patch.apply(data).unwrap(), b"hello\nworld\n".to_vec());
+    }
+
+    #[test]
+    fn test_apply_normal_diff_add_after_line() {
+        let patch = EdPatch::parse_patch(b"1a2\n> b\n").unwrap();
+        let data = &[&b"a\n"[..]][..];
+        assert_eq!(patch.apply(data).unwrap(), b"a\nb\n".to_vec());
+    }
+
+    #[test]
+    fn test_apply_normal_diff_add_at_top() {
+        let patch = EdPatch::parse_patch(b"0a1\n> top\n").unwrap();
+        let data = &[&b"a\n"[..]][..];
+        assert_eq!(patch.apply(data).unwrap(), b"top\na\n".to_vec());
+    }
+
+    #[test]
+    fn test_apply_normal_diff_remove_last_line() {
+        let patch = EdPatch::parse_patch(b"1d0\n< a\n").unwrap();
+        let data = &[&b"a\n"[..]][..];
+        assert_eq!(patch.apply(data).unwrap(), b"".to_vec());
+    }
+
+    #[test]
+    fn test_apply_normal_diff_change_with_different_line() {
+        let patch = EdPatch::parse_patch(b"1c2\n< a\n---\n> x\n").unwrap();
+        let data = &[&b"a\n"[..]][..];
+        assert_eq!(patch.apply(data).unwrap(), b"x\n".to_vec());
+    }
+
+    #[test]
+    fn test_apply_multi_hunk_add_offset() {
+        let patch = EdPatch::parse_patch(b"0a1\n> top\n2a4\n> bottom\n").unwrap();
+        let data = &[&b"a\n"[..], &b"b\n"[..]];
+        assert_eq!(patch.apply(data).unwrap(), b"top\na\nb\nbottom\n".to_vec());
+    }
+
+    #[test]
+    fn test_apply_multi_hunk_remove_offset() {
+        let patch = EdPatch::parse_patch(b"1d0\n< a\n3d1\n< c\n").unwrap();
+        let data = &[&b"a\n"[..], &b"b\n"[..], &b"c\n"[..]];
+        assert_eq!(patch.apply(data).unwrap(), b"b\n".to_vec());
+    }
+
+    #[test]
+    fn test_apply_multi_hunk_add_then_change() {
+        let patch = EdPatch::parse_patch(b"0a1\n> top\n2c3\n< b\n---\n> x\n").unwrap();
+        let data = &[&b"a\n"[..], &b"b\n"[..]];
+        assert_eq!(patch.apply(data).unwrap(), b"top\na\nx\n".to_vec());
+    }
+
+    #[test]
+    fn test_apply_remove_then_add() {
+        let patch = EdPatch::parse_patch(b"1d0\n< a\n2a3\n> x\n").unwrap();
+        let data = &[&b"a\n"[..], &b"b\n"[..], &b"c\n"[..]];
+        assert_eq!(patch.apply(data).unwrap(), b"b\nx\nc\n".to_vec());
+    }
+
+    #[test]
+    fn test_apply_zero_line_remove_is_an_error() {
+        let patch = EdPatch::parse_patch(b"0d1\n< a\n").unwrap();
+        let data = &[&b"a\n"[..]][..];
+        assert_eq!(patch.apply(data).unwrap_err(), "line 0 does not exist");
+    }
+
+    #[test]
+    fn test_apply_zero_line_change_is_an_error() {
+        let patch = EdPatch::parse_patch(b"0c1\n< a\n---\n> x\n").unwrap();
+        let data = &[&b"a\n"[..]][..];
+        assert_eq!(patch.apply(data).unwrap_err(), "line 0 does not exist");
+    }
+
+    #[test]
+    fn test_apply_add_past_end_is_an_error() {
+        let patch = EdPatch::parse_patch(b"2a3\n> x\n").unwrap();
+        let data = &[&b"a\n"[..]][..];
+        assert_eq!(patch.apply(data).unwrap_err(), "line 2 does not exist");
     }
 
     #[test]
